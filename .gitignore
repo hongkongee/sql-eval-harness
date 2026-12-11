@@ -10,3 +10,6 @@ results/
 nohup.out
 *.log
 test_set/
+
+# 내부 업무 자료 (공개 저장소에 올리지 않음)
+data/*.xlsx
