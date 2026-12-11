@@ -183,7 +183,7 @@ def score_one(args, run: int, cases: list[dict], gold_check: dict, slow: set[str
         "db_current_date": db_date, "재료 기준일(채점 시 CURRENT_DATE 대체)": {str(k): v for k, v in as_of.items()},
         "응답 없음": len(missing),
         "전체": subset(rows),
-        "EX 판단용(정답 실행 실패·빈 결과 제외)": subset(judged),
+        "EX 판단용(정답 SQL이 0행이거나 실행 오류인 문항 제외)": subset(judged),
         "학습셋 겹침 제외": subset([r for r in rows if not r["학습셋 겹침"]]),
         **{f"{k}:{v}": subset([r for r in rows if r[k] == v])
            for k in GROUP_KEYS for v in sorted({r[k] for r in rows if r[k]})},

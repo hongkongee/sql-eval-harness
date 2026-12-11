@@ -7,6 +7,7 @@
   4. 난이도·질의유형별 EX
   5. 갈린 문항 목록 (compare_items.csv에 전체)
   6. 성능: 동시성별 TTFT / TPOT / E2E / 처리량, KV cache 최대 사용률
+  7. 서버 측정: 결과 폴더에 server_metrics.md(VRAM·GPU 사용률 등 서버 로그 값)가 있으면 그대로 붙임
 
     python3 precision_eval/compare.py --testset test_set/<new>.jsonl --base bf16 --targets fp8 [fp8kv]
 결과: results/<테스트셋 이름>/compare/compare.md, compare_items.csv
@@ -22,7 +23,9 @@ import random
 import statistics
 from pathlib import Path
 
-from common import norm_sql, testset_dir
+from collections import Counter
+
+from common import case_as_of, load_slow_ids, load_testset, norm_sql, testset_dir
 
 GROUP_KEYS = ("difficulty", "query_type")
 
@@ -125,11 +128,58 @@ def ratio(a, b) -> str:
     return f"{b / a:.2f}배" if a and b else "-"
 
 
+def conditions_section(args, root: Path, conds, runs, ids, first) -> list[str]:
+    """보고서 맨 앞: 테스트 조건 요약과 지표 설명 (결과 폴더의 기록에서 자동으로 채움)"""
+    cases = {c["id"]: c for c in load_testset(args.testset)}
+    days = Counter(case_as_of(cases[i]) for i in ids if i in cases)
+    n_judged = sum(judged(first[i]) for i in ids)
+    n_empty = sum(first[i].get("정답 실행") == "empty" for i in ids)
+    diff = Counter(first[i].get("difficulty") for i in ids if first[i].get("difficulty"))
+    slow = load_slow_ids(args.testset)
+    run_dir = root / "quality" / args.base / "run1"
+    sp_src = (run_dir / "system_prompt_source.txt")
+    sp_txt = (run_dir / "system_prompt.txt")
+    sp = (f"`{Path(sp_src.read_text(encoding='utf-8').strip()).name}` ({len(sp_txt.read_text(encoding='utf-8'))}자)"
+          if sp_src.exists() and sp_txt.exists() else "학습 때 문구 (기록 없음)")
+    mt = Counter(r.get("max_tokens", "") for c in conds for run in runs[c] for r in run.values())
+    mt_main = mt.most_common(1)[0][0] if mt else "-"
+    capped = sorted({i for c in conds for run in runs[c] for i, r in run.items()
+                     if r.get("max_tokens") not in ("", mt_main)})
+    n_runs = ", ".join(f"{c} {len(runs[c])}회" for c in conds)
+
+    L = ["## 테스트 조건 요약", "",
+         "| 구분 | 내용 |", "|---|---|",
+         f"| 비교 | {' vs '.join(conds)} — 같은 병합 모델, 가중치 정밀도만 다름 |",
+         f"| 환경 | {args.env or '(--env로 지정 안 함)'} |",
+         f"| 테스트셋 | `{Path(args.testset).name}` {len(ids)}문항"
+         + (f" (난이도 {', '.join(f'{k} {v}' for k, v in sorted(diff.items()))})" if diff else "") + " |",
+         f"| 재료 기준일 | {', '.join(str(d) for d in days)} — 정답·모델 SQL의 CURRENT_DATE를 이 날짜로 바꿔 채점 |",
+         f"| 시스템 프롬프트 | {sp} |",
+         "| 사용자 메시지 | `[질의]` + 테스트셋 `text`, `[재료]` + 테스트셋 `input` 전체 |",
+         f"| 생성 설정 | temperature 0, max_tokens {mt_main}"
+         + (f" (입력이 길어 줄인 문항: {', '.join(capped)})" if capped else "") + ", 한 번에 하나씩 순차 요청 |",
+         f"| 회차 | {n_runs} |",
+         f"| 채점 | 샌드박스 PostgreSQL. 모델 SQL 실행 제한 30초 (정답이 오래 걸리는 {len(slow)}문항은 120초), 초과하면 오답 |",
+         f"| 판단용 문항 | {n_judged}문항 = 전체에서 **정답 SQL**이 0행({n_empty}문항)이거나 실행 오류인 문항을 뺀 것 |",
+         "",
+         "### 지표 설명", "",
+         "| 지표 | 뜻 |", "|---|---|",
+         "| EX | 모델 SQL과 정답 SQL을 샌드박스에서 실행한 결과가 같은지. 정답에 ORDER BY가 있으면 순서까지 비교. **주 지표** |",
+         "| EX 판단용 | 위 판단용 문항만의 EX. 정답이 0행이면 모델이 0행만 내도 pass라서, 실제 정확도는 이 값으로 봄 |",
+         "| EM | 공백·대소문자·끝 세미콜론만 정리하고 정답 SQL과 문자열이 같은지 (표현이 다르면 결과가 같아도 fail) |",
+         "| EXPLAIN 통과 (문법 유효성) | 샌드박스에서 `EXPLAIN <모델 SQL>`이 성공하는지. 문법, 테이블·컬럼 존재, 타입·함수까지 확인하고 실행 결과는 보지 않음 |",
+         "| concept 선택 | 재료의 개념 후보 중 모델이 SQL에 쓴 concept_id 집합이 정답과 정확히 같은지. 정답·모델 모두 concept_id를 안 쓰는 문항은 제외 |",
+         "| 응답시간 | 요청을 보내고 응답 전체를 받을 때까지 (클라이언트 측정, 네트워크 포함) |",
+         ""]
+    return L
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--testset", required=True)
     p.add_argument("--base", default="bf16")
     p.add_argument("--targets", nargs="+", default=["fp8"])
+    p.add_argument("--env", default="", help="보고서에 적을 실행 환경 (예: \"L40S 1장, vLLM 0.26.0\")")
     args = p.parse_args()
 
     root = testset_dir(args.testset)
@@ -137,11 +187,12 @@ def main() -> None:
     runs = {c: load_runs(root, c) for c in conds}
     ids = sorted(set.intersection(*(set(r) for c in conds for r in runs[c])), key=lambda x: (len(x), x))
     first = runs[args.base][0]
-    L: list[str] = [f"# 배포 정밀도 비교: {' vs '.join(conds)}", "",
-                    f"- 테스트셋: `{args.testset}` / 모든 조건·회차에 공통으로 있는 문항 {len(ids)}개", ""]
+    L: list[str] = [f"# 배포 정밀도 비교: {' vs '.join(conds)}", ""]
+    L += conditions_section(args, root, conds, runs, ids, first)
 
     # 서버 정보
-    L += ["| 조건 | 회차 | 모델 경로(root) | vLLM | max_model_len | KV cache 토큰 | KV cache 메모리 | KV 정밀도 | prefix caching |",
+    L += ["### 조건별 서버 설정 (서버 /v1/models·/metrics에서 자동 기록)", "",
+          "| 조건 | 회차 | 모델 경로(root) | vLLM | max_model_len | KV cache 토큰 | KV cache 메모리 | KV 정밀도 | prefix caching |",
           "|---|---|---|---|---|---|---|---|---|"]
     seen = set()
     for c in conds:
@@ -161,7 +212,7 @@ def main() -> None:
     L += ["## 1. 한눈에 보기 (회차 평균, 괄호는 회차 최저~최고)", "",
           "| 지표 | " + " | ".join(conds) + " |", "|---|" + "---|" * len(conds)]
     metric_rows = [
-        ("EX", "EX 결과", None), ("EX 판단용 (정답 실패·빈 결과 제외)", "EX 결과", judged),
+        ("EX", "EX 결과", None), ("EX 판단용 (정답 SQL이 0행이거나 실행 오류인 문항 제외)", "EX 결과", judged),
         ("EM", "EM 결과", None), ("EXPLAIN 통과", "실행검증 결과", None), ("concept 선택", "concept 판정", None),
     ]
     for label, key, filt in metric_rows:
@@ -202,10 +253,11 @@ def main() -> None:
     for t in args.targets:
         L += [f"## 3. 짝 비교: {args.base} vs {t}", "",
               "문항마다 회차 다수결(맞힌 회차 비율 0.5 이상이면 맞음)로 판정합니다. "
-              "EX 차이는 문항별 '맞힌 회차 비율'의 차이를 평균한 값이고, 신뢰구간은 문항을 다시 뽑는 부트스트랩(1만 번)입니다.", "",
+              "EX 차이는 문항별 '맞힌 회차 비율'의 차이를 평균한 값이고, 신뢰구간은 문항을 다시 뽑는 부트스트랩(1만 번)입니다. "
+              "판단용은 **정답 SQL** 기준으로 거른 것이며, 모델 SQL이 문법 오류·실행 오류·시간 초과인 문항은 빼지 않고 오답으로 셉니다.", "",
               "| 범위 | 문항 | 둘 다 맞음 | 기준만 맞음 | 비교만 맞음 | 둘 다 틀림 | EX 차이(비교−기준) | 95% 신뢰구간 | McNemar p |",
               "|---|---|---|---|---|---|---|---|---|"]
-        for label, sub in (("전체", ids), ("판단용", [i for i in ids if judged(first[i])]),
+        for label, sub in (("전체", ids), ("판단용 (정답 SQL 0행·실행 오류 제외)", [i for i in ids if judged(first[i])]),
                            ("학습셋 겹침 제외", [i for i in ids if not first[i].get("학습셋 겹침")])):
             r = paired(runs[args.base], runs[t], sub)
             L.append(f"| {label} | {r['n']} | {r['both']} | {r['only_base']} | {r['only_target']} | {r['neither']} | "
@@ -269,6 +321,11 @@ def main() -> None:
                     f"{a['server_peak']['kv_cache'] * 100:.0f}% → {b['server_peak']['kv_cache'] * 100:.0f}% | "
                     f"{'있음' if a['busy_before'] or b['busy_before'] else '-'} |")
             L.append("")
+
+    # 7. 서버 측정 (서버 로그·nvidia-smi 값). 결과 폴더에 server_metrics.md를 두면 그대로 붙인다.
+    notes = root / "server_metrics.md"
+    if notes.exists():
+        L += ["", notes.read_text(encoding="utf-8").strip(), ""]
 
     out = root / "compare"
     out.mkdir(parents=True, exist_ok=True)
