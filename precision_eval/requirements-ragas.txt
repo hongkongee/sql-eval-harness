@@ -1,0 +1,2 @@
+-r ../scripts/requirements-eval-api.txt
+ragas==0.4.4

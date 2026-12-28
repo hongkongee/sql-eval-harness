@@ -168,7 +168,7 @@ def collect_components(node: exp.Expression, path: str, result: dict) -> None:
         collect_components(child, f"{path}.{pos}", result)
 
 
-def normalize_query(sql: str, schema: dict, as_of: str | None) -> exp.Expression:
+def parse_query(sql: str, as_of: str | None) -> exp.Expression:
     # 미해결 개념은 실제 코드 0과 같은 것으로 채점하지 않는다.
     sql = base.PLACEHOLDER_RE.sub(lambda m: exp.Literal.string(m[0]).sql("postgres"), sql)
     statements = [stmt for stmt in sqlglot.parse(sql, read="postgres") if stmt is not None]
@@ -178,6 +178,11 @@ def normalize_query(sql: str, schema: dict, as_of: str | None) -> exp.Expression
     if as_of:
         for date in list(tree.find_all(exp.CurrentDate)):
             date.replace(exp.cast(exp.Literal.string(as_of), "DATE"))
+    return tree
+
+
+def normalize_query(sql: str, schema: dict, as_of: str | None) -> exp.Expression:
+    tree = parse_query(sql, as_of)
     normalize_table_aliases(tree, schema)
     return tree
 
