@@ -1,9 +1,10 @@
 """PostgreSQL SQL 구성요소 일치(CM). 쿼리 블록별 부분 일치를 집계한다.
 
-바깥 SELECT는 서로 비교하고, 같은 부모 아래의 CTE·서브쿼리·집합 연산
-분기는 AST 등장 순서대로 비교한다. SELECT와 ORDER BY의 순서를 유지하고
-WHERE, HAVING, JOIN ON의 최상위 AND 조건은 절 안에서 순서 없이 비교한다.
-OR 묶음, 값, 연산자, JOIN 종류는 유지한다. CTE 이름과 출력 별칭도 유지한다.
+바깥 SELECT는 서로 비교한다. WHERE, HAVING, JOIN ON의 최상위 AND 조건과
+그 안에서 같은 자리를 차지하는 동일 역할의 하위 쿼리들은 순서 없이 비교한다.
+다른 하위 블록은 기존 등장 순서로 대응한다. SELECT, ORDER BY, 집합 연산 분기 순서는 유지한다.
+OR 묶음, 연산자, JOIN 종류, CTE 이름, 출력 별칭은 유지한다.
+개념 ID 컬럼과 직접 비교하는 숫자 리터럴만 CM에서 무시한다.
 조건 이동이나 SQL의 실행 결과 동등성은 판정하지 않는다.
 
 입력: 기존 items.csv 또는 독립 테스트셋과 모델의 responses.jsonl.
@@ -14,6 +15,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import csv
+from dataclasses import dataclass
 import json
 from pathlib import Path
 
@@ -32,6 +34,9 @@ COMPONENTS = (
     "SELECT", "DISTINCT", "FROM", "JOIN", "JOIN ON", "WHERE", "GROUP BY",
     "HAVING", "ORDER BY", "LIMIT", "OFFSET", "WITH", "SET OP", "VALUES",
 )
+NUMERIC_COMPARISONS = (
+    exp.EQ, exp.NEQ, exp.LT, exp.LTE, exp.GT, exp.GTE, exp.NullSafeEQ, exp.NullSafeNEQ,
+)
 
 
 def render(node: exp.Expression) -> str:
@@ -41,13 +46,17 @@ def render(node: exp.Expression) -> str:
     ).sql(dialect="postgres", comments=False)
 
 
-def predicates(node: exp.Expression):
+def conjuncts(node: exp.Expression):
     node = node.unnest()
     if isinstance(node, exp.And):
-        yield from predicates(node.this)
-        yield from predicates(node.expression)
+        yield from conjuncts(node.this)
+        yield from conjuncts(node.expression)
     else:
-        yield render(node)
+        yield node
+
+
+def predicates(node: exp.Expression):
+    return (render(condition) for condition in conjuncts(node))
 
 
 def normalize_table_aliases(tree: exp.Expression, schema: dict) -> None:
@@ -113,17 +122,32 @@ def normalize_table_aliases(tree: exp.Expression, schema: dict) -> None:
                 source.set("alias", None)
 
 
-def child_blocks(node: exp.Expression):
+def child_blocks(node: exp.Expression, role=()):
+    """부모 쿼리의 절과 연산자 경로를 하위 블록의 역할로 기록한다."""
     for child in node.iter_expressions():
+        position = child.index if child.index is not None else -1
+        child_role = (*role, (node.key, child.arg_key or "", position))
         if isinstance(child, QUERY_BLOCKS):
-            yield child
+            yield child_role, child
+        elif isinstance(node, (exp.Where, exp.Having)) or (
+            isinstance(node, exp.Join) and child.arg_key == "on"
+        ):
+            for index, condition in enumerate(conjuncts(child)):
+                blocks = list(child_blocks(condition))
+                # 쿼리가 여럿 들어 있는 복합 조건은 내부 블록의 소속을 유지한다.
+                position = index if len(blocks) > 1 else -1
+                for condition_role, block in blocks:
+                    # IN 서브쿼리는 같은 바깥 컬럼과 연결된 조건 안에서만 대응한다.
+                    yield (*child_role, ("conjunct", render(condition), position), *condition_role), block
         else:
-            yield from child_blocks(child)
+            yield from child_blocks(child, child_role)
 
 
-def collect_components(node: exp.Expression, path: str, result: dict) -> None:
+def collect_components(node: exp.Expression) -> Counter:
+    result = Counter()
+
     def add(component, value):
-        result.setdefault(component, Counter())[(path, value)] += 1
+        result[(component, value)] += 1
 
     if isinstance(node, exp.Select):
         for pos, item in enumerate(node.expressions, 1):
@@ -164,8 +188,90 @@ def collect_components(node: exp.Expression, path: str, result: dict) -> None:
     for key in ("limit", "offset", "with_"):
         if clause := node.args.get(key):
             add(key.rstrip("_").upper(), render(clause))
-    for pos, child in enumerate(child_blocks(node), 1):
-        collect_components(child, f"{path}.{pos}", result)
+    return result
+
+
+@dataclass
+class QueryBlock:
+    components: Counter
+    children: list[tuple[tuple, QueryBlock]]
+    signature: tuple
+
+
+def build_block(node: exp.Expression) -> QueryBlock:
+    components = collect_components(node)
+    children = [(role, build_block(child)) for role, child in child_blocks(node)]
+    child_signatures = tuple(sorted((role, child.signature) for role, child in children))
+    return QueryBlock(components, children, (tuple(sorted(components.items())), child_signatures))
+
+
+def block_affinity(gold: QueryBlock, predicted: QueryBlock) -> tuple:
+    common = gold.components & predicted.components
+    sources = sum(n for (kind, _), n in common.items() if kind in ("FROM", "JOIN"))
+    filters = sum(n for (kind, _), n in common.items() if kind in ("WHERE", "JOIN ON", "HAVING"))
+    return gold.signature == predicted.signature, sources, filters, sum(common.values())
+
+
+def match_siblings(gold: list, predicted: list, gold_slots: set, predicted_slots: set) -> dict:
+    candidates = [
+        (block_affinity(gold[i][1], predicted[j][1]), i, j)
+        for i in gold_slots for j in predicted_slots
+    ]
+    # 완전 일치부터 짝짓고, 참조 소스·조건·공통 구성요소 순으로 우선한다.
+    pairs = {}
+    used = set()
+    for _, i, j in sorted(candidates, key=lambda pair: (pair[0], -pair[1], -pair[2]), reverse=True):
+        if i not in pairs and j not in used:
+            pairs[i] = j
+            used.add(j)
+    return pairs
+
+
+def pair_children(gold: list, predicted: list):
+    pairs = {i: i for i in range(min(len(gold), len(predicted)))}
+    groups = {}
+    for side, blocks in enumerate((gold, predicted)):
+        for i, (role, _) in enumerate(blocks):
+            if any(kind == "conjunct" and pos == -1 for kind, _, pos in role):
+                groups.setdefault(role, (set(), set()))[side].add(i)
+
+    for gold_slots, predicted_slots in groups.values():
+        slots = gold_slots | predicted_slots
+        if not gold_slots or not predicted_slots or len(slots) < 2:
+            continue
+        # 다른 역할이 차지한 자리를 제치고 당겨 오면 기존 부분 일치까지 달라진다.
+        if any((i < len(gold) and i not in gold_slots)
+               or (i < len(predicted) and i not in predicted_slots) for i in slots):
+            continue
+        for i in slots:
+            pairs.pop(i, None)
+        pairs.update(match_siblings(gold, predicted, gold_slots, predicted_slots))
+
+    for i, (_, block) in enumerate(gold):
+        j = pairs.get(i)
+        yield block, predicted[j][1] if j is not None else None
+    used = set(pairs.values())
+    for j, (_, block) in enumerate(predicted):
+        if j not in used:
+            yield None, block
+
+
+def align_components(gold: QueryBlock, predicted: QueryBlock | None) -> tuple[dict, dict]:
+    expected, actual = {}, {}
+
+    def visit(left, right, path):
+        if left:
+            for (kind, value), count in left.components.items():
+                expected.setdefault(kind, Counter())[(path, value)] += count
+        if right:
+            for (kind, value), count in right.components.items():
+                actual.setdefault(kind, Counter())[(path, value)] += count
+        children = pair_children(left.children if left else [], right.children if right else [])
+        for i, (left_child, right_child) in enumerate(children, 1):
+            visit(left_child, right_child, f"{path}.{i}")
+
+    visit(gold, predicted, "1")
+    return expected, actual
 
 
 def parse_query(sql: str, as_of: str | None) -> exp.Expression:
@@ -187,10 +293,38 @@ def normalize_query(sql: str, schema: dict, as_of: str | None) -> exp.Expression
     return tree
 
 
-def parse_components(sql: str, schema: dict, as_of: str | None) -> dict:
-    result = {}
-    collect_components(normalize_query(sql, schema, as_of), "1", result)
-    return result
+def is_concept_id(node: exp.Expression) -> bool:
+    column = node.unnest()
+    if not isinstance(column, exp.Column):
+        return False
+    name = column.name.lower()
+    return name == "concept_id" or name.endswith("_concept_id")
+
+
+def normalize_concept_values(tree: exp.Expression) -> None:
+    """CM용 AST에서 개념 ID 컬럼의 직접 비교값만 공통 표식으로 바꾼다."""
+    for node in tree.find_all(*NUMERIC_COMPARISONS, exp.In, exp.Between):
+        if isinstance(node, NUMERIC_COMPARISONS):
+            left, right = node.this, node.expression
+            if is_concept_id(left) and right.unnest().is_number:
+                node.set("expression", exp.Var(this="<개념 코드>"))
+            elif is_concept_id(right) and left.unnest().is_number:
+                node.set("this", exp.Var(this="<개념 코드>"))
+        elif isinstance(node, exp.In):
+            values = node.expressions
+            if is_concept_id(node.this) and any(value.unnest().is_number for value in values):
+                others = [value for value in values if not value.unnest().is_number]
+                node.set("expressions", [*others, exp.Var(this="<개념 코드>")])
+        elif is_concept_id(node.this):
+            for bound in ("low", "high"):
+                if node.args[bound].unnest().is_number:
+                    node.set(bound, exp.Var(this="<개념 코드>"))
+
+
+def parse_components(sql: str, schema: dict, as_of: str | None) -> QueryBlock:
+    tree = normalize_query(sql, schema, as_of)
+    normalize_concept_values(tree)
+    return build_block(tree)
 
 
 def index_rows(rows, label: str) -> dict:
@@ -260,7 +394,7 @@ def score_row(row, schema: dict) -> dict:
     except (SqlglotError, ValueError) as error:
         return {**item, "status": "gold_parse_error", "error": str(error)}
 
-    predicted = {}
+    predicted = None
     status = "missing_response" if predicted_sql is None else "ok"
     if predicted_sql is not None:
         try:
@@ -269,6 +403,7 @@ def score_row(row, schema: dict) -> dict:
             status = "prediction_parse_error"
             item["error"] = str(error)
 
+    gold, predicted = align_components(gold, predicted)
     components = {}
     for name in COMPONENTS:
         expected, actual = gold.get(name, Counter()), predicted.get(name, Counter())
