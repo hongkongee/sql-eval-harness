@@ -86,6 +86,23 @@ python3 compare.py --testset $TS --base bf16_tts --targets fp8_tts
 
 회차가 1개면 잡음 바닥(같은 조건끼리 갈리는 비율)은 나오지 않습니다. 결과(`results/`)는 `.gitignore` 대상이라 커밋되지 않습니다.
 
+## SQL 구성요소 일치 평가(CM)
+
+저장된 생성 응답과 정답 SQL은 `python3 score_cm.py --testset "$TS" --responses "$RESP" --output-dir "$OUT"`으로 채점합니다.
+문항마다 모든 구성요소의 일치 항목 수와 정답·생성 항목 수를 먼저 합산해 Precision, Recall, F1을 계산합니다.
+`cm_items.jsonl`의 각 문항 `overall`에 이 항목 수와 점수를 기록합니다.
+
+`cm_summary.json`의 대표 점수 `overall.f1`은 문항별 F1의 산술평균입니다. Precision과 Recall도 문항별로 평균해
+모든 문항에 같은 가중치를 부여합니다. `micro`에는 전체 항목 수를 합산한 점수를, `components`에는 절별 점수를 남깁니다.
+응답 누락, 생성 SQL 파싱 실패, 문항에서 분모가 0인 지표는 0점으로 평균에 포함합니다.
+정답 SQL 파싱 실패는 문항 ID와 오류를 출력하고 채점을 중단합니다.
+
+기본 모드 `aligned`는 하위 쿼리 블록을 대응한 뒤 비교합니다. 보조 점수는 별도 출력 폴더에 저장합니다.
+`--block-matching same-depth`는 같은 절·깊이에서만 블록 위치를 무시하고,
+`--block-matching ignore-position`은 깊이도 무시합니다. 두 모드 모두 `WHERE`와 `JOIN ON`을 각각 비교하며 중복 횟수도 집계합니다.
+`cm_summary.json`의 `block_matching`에 모드를 기록합니다. 보조 모드의 문항별 `by_block`에는
+깊이별 점수(`depth:0`, `depth:1` 등) 또는 해당 절의 통합 점수(`*`)가 들어갑니다.
+
 ## 보고서에서 볼 것
 
 | 섹션 | 볼 것 |
@@ -108,3 +125,4 @@ python3 compare.py --testset $TS --base bf16_tts --targets fp8_tts
 | `run_quality.py` | 품질 생성(`generate`)과 채점(`score`). 채점 함수는 `scripts/eval_api_model.py`, concept 채점은 `adapter_prompt_eval/run_final_eval.py`를 그대로 씀 |
 | `bench.py` | 동시성별 성능 측정 (스트리밍으로 TTFT/TPOT) |
 | `compare.py` | 조건 비교 보고서 |
+| `score_cm.py` | SQL 구성요소 채점 및 문항별 Macro-F1 집계 |
