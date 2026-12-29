@@ -5,10 +5,12 @@
 다른 하위 블록은 기존 등장 순서로 대응한다. SELECT, ORDER BY, 집합 연산 분기 순서는 유지한다.
 OR 묶음, 연산자, JOIN 종류, CTE 이름, 출력 별칭은 유지한다.
 개념 ID 컬럼과 직접 비교하는 숫자 리터럴만 CM에서 무시한다.
-조건 이동이나 SQL의 실행 결과 동등성은 판정하지 않는다.
+서로 다른 절은 별도로 비교하며 SQL의 실행 결과 동등성은 판정하지 않는다.
+--block-matching same-depth는 같은 절과 깊이 안에서만 블록 위치를 무시한다.
+--block-matching ignore-position은 같은 절 안에서 블록 위치와 깊이를 무시한다.
 
 입력: 기존 items.csv 또는 독립 테스트셋과 모델의 responses.jsonl.
-출력: cm_items.jsonl(문항별 불일치), cm_summary.json(전체 및 구성요소별 micro P/R/F1).
+출력: cm_items.jsonl(문항별 P/R/F1과 불일치), cm_summary.json(문항 평균과 micro P/R/F1).
 """
 from __future__ import annotations
 
@@ -17,6 +19,7 @@ from collections import Counter
 import csv
 from dataclasses import dataclass
 import json
+from math import fsum
 from pathlib import Path
 
 import sqlglot
@@ -353,7 +356,8 @@ def input_rows(args):
                 }
         return
 
-    responses = index_rows(base.load_jsonl(str(args.responses)), "모델 응답")
+    response_rows = base.load_jsonl(str(args.responses))
+    responses = index_rows(response_rows, "모델 응답") if response_rows else {}
     extra = responses.keys() - cases.keys()
     if extra:
         raise ValueError(f"테스트셋에 없는 응답 ID: {sorted(extra)[:10]}")
@@ -372,7 +376,21 @@ def scores(matched: int, predicted: int, gold: int) -> dict:
     }
 
 
-def compare_component(expected: Counter, actual: Counter) -> dict:
+def pooled_scores(rows) -> dict:
+    totals = Counter()
+    for row in rows:
+        for key in ("matched", "predicted", "gold"):
+            totals[key] += row[key]
+    return scores(totals["matched"], totals["predicted"], totals["gold"])
+
+
+def compare_component(expected: Counter, actual: Counter, *, block_matching: str = "aligned") -> dict:
+    if block_matching == "ignore-position":
+        expected = Counter(("*", value) for _, value in expected.elements())
+        actual = Counter(("*", value) for _, value in actual.elements())
+    elif block_matching == "same-depth":
+        expected = Counter((f"depth:{path.count('.')}", value) for path, value in expected.elements())
+        actual = Counter((f"depth:{path.count('.')}", value) for path, value in actual.elements())
     matched = expected & actual
     by_block = {}
     for index, bag in enumerate((matched, actual, expected)):
@@ -386,13 +404,13 @@ def compare_component(expected: Counter, actual: Counter) -> dict:
     }
 
 
-def score_row(row, schema: dict) -> dict:
+def score_row(row, schema: dict, *, block_matching: str = "aligned") -> dict:
     key, gold_sql, predicted_sql, as_of, metadata = row
     item = {"id": key, **metadata}
     try:
         gold = parse_components(gold_sql or "", schema, as_of)
     except (SqlglotError, ValueError) as error:
-        return {**item, "status": "gold_parse_error", "error": str(error)}
+        raise ValueError(f"정답 SQL 파싱 실패 (문항 ID {key}): {error}") from error
 
     predicted = None
     status = "missing_response" if predicted_sql is None else "ok"
@@ -408,8 +426,32 @@ def score_row(row, schema: dict) -> dict:
     for name in COMPONENTS:
         expected, actual = gold.get(name, Counter()), predicted.get(name, Counter())
         if expected or actual:
-            components[name] = compare_component(expected, actual)
-    return {**item, "status": status, "components": components}
+            components[name] = compare_component(expected, actual, block_matching=block_matching)
+    overall = pooled_scores(components.values())
+    # 분모가 없는 문항도 0점으로 전체 문항 평균에 포함한다.
+    for name in ("precision", "recall", "f1"):
+        if overall[name] is None:
+            overall[name] = 0.0
+    return {**item, "status": status, "overall": overall, "components": components}
+
+
+def summarize(items: list[dict]) -> dict:
+    n = len(items)
+    overall = {
+        metric: fsum(item["overall"][metric] for item in items) / n if n else None
+        for metric in ("precision", "recall", "f1")
+    }
+    aggregate = {
+        name: pooled_scores(item["components"][name] for item in items if name in item["components"])
+        for name in COMPONENTS
+    }
+    return {
+        "n": n,
+        "status_counts": Counter(item["status"] for item in items),
+        "overall": overall,
+        "micro": pooled_scores(item["overall"] for item in items),
+        "components": aggregate,
+    }
 
 
 def add_input_arguments(parser: argparse.ArgumentParser) -> None:
@@ -427,23 +469,21 @@ def validate_input_arguments(parser: argparse.ArgumentParser, args: argparse.Nam
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     add_input_arguments(parser)
+    parser.add_argument(
+        "--block-matching", choices=["aligned", "same-depth", "ignore-position"], default="aligned",
+        help="aligned: 기존 블록 대응, same-depth: 같은 절·깊이에서 위치 무시, "
+             "ignore-position: 같은 절에서 위치와 깊이 무시",
+    )
     args = parser.parse_args()
     validate_input_arguments(parser, args)
 
     try:
         schema = base.load_schema(str(DDL))
-        items = [score_row(row, schema) for row in input_rows(args)]
+        items = [score_row(row, schema, block_matching=args.block_matching) for row in input_rows(args)]
     except (OSError, ValueError, KeyError) as error:
         parser.exit(2, f"[오류] {error}\n")
-    counts = Counter(item["status"] for item in items)
-    aggregate = {}
-    for name in COMPONENTS:
-        rows = [item["components"][name] for item in items if name in item.get("components", {})]
-        aggregate[name] = scores(*(sum(row[key] for row in rows)
-                                   for key in ("matched", "predicted", "gold")))
-    overall = scores(*(sum(component[key] for component in aggregate.values())
-                       for key in ("matched", "predicted", "gold")))
-    summary = {"n": len(items), "status_counts": counts, "overall": overall, "components": aggregate}
+    summary = summarize(items)
+    summary["block_matching"] = args.block_matching
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with (args.output_dir / "cm_items.jsonl").open("w", encoding="utf-8") as stream:
@@ -451,7 +491,8 @@ def main() -> None:
             stream.write(json.dumps(item, ensure_ascii=False) + "\n")
     summary_path = args.output_dir / "cm_summary.json"
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"문항 {len(items)}건, 상태 {dict(counts)} → {summary_path}")
+    print(f"문항 {len(items)}건, CM F1({args.block_matching}, 문항 평균) "
+          f"{summary['overall']['f1']:.2%} → {summary_path}")
 
 
 if __name__ == "__main__":

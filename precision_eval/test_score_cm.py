@@ -1,7 +1,12 @@
-"""PostgreSQL CM의 정규화와 하위 블록 대응 회귀 테스트."""
+"""PostgreSQL CM의 정규화, 하위 블록 대응 및 점수 집계 회귀 테스트."""
+from contextlib import redirect_stderr
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from score_cm import normalize_query, score_row
+from score_cm import main, normalize_query, score_row, summarize
 
 
 class ConceptComparisonTest(unittest.TestCase):
@@ -118,6 +123,86 @@ class SiblingBlockTest(unittest.TestCase):
         gold = "SELECT (SELECT id FROM t), (SELECT id FROM u)"
         predicted = "SELECT (SELECT id FROM u), (SELECT id FROM t)"
         self.assertEqual(self.score(gold, predicted)["FROM"]["matched"], 0)
+
+
+class QuestionAggregationTest(unittest.TestCase):
+    def test_macro_and_micro_differ_for_unequal_queries(self):
+        short = score_row(("short", "SELECT 1", "SELECT 1", None, {}), {})
+        long = score_row(("long", "SELECT a, b, c, d FROM t WHERE k = 1",
+                          "SELECT e, f, g FROM t WHERE k = 2", None, {}), {})
+        self.assertEqual(long["overall"], {
+            "matched": 1, "predicted": 5, "gold": 6,
+            "precision": 1 / 5, "recall": 1 / 6, "f1": 2 / 11,
+        })
+        result = summarize([short, long])
+        self.assertAlmostEqual(result["overall"]["precision"], 3 / 5)
+        self.assertAlmostEqual(result["overall"]["recall"], 7 / 12)
+        self.assertAlmostEqual(result["overall"]["f1"], 13 / 22)
+        self.assertAlmostEqual(result["micro"]["f1"], 4 / 13)
+        self.assertAlmostEqual(result["components"]["FROM"]["f1"], 1)
+
+    def test_missing_and_invalid_predictions_count_as_zero(self):
+        rows = [score_row((str(i), "SELECT 1", sql, None, {}), {})
+                for i, sql in enumerate(("SELECT 1", None, "SELECT ("))]
+        self.assertEqual([row["status"] for row in rows],
+                         ["ok", "missing_response", "prediction_parse_error"])
+        self.assertEqual([row["overall"]["f1"] for row in rows], [1, 0, 0])
+        self.assertEqual(summarize(rows)["overall"], dict.fromkeys(("precision", "recall", "f1"), 1 / 3))
+        self.assertIsNone(summarize([])["overall"]["f1"])
+
+    def test_invalid_gold_stops_cli_before_writing_scores(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            csv_path = path / "items.csv"
+            csv_path.write_text("id,모델 SQL,정답 SQL\n1,SELECT 1,SELECT 1\nbad,SELECT 1,SELECT (\n",
+                                encoding="utf-8")
+            output = path / "output"
+            stderr = StringIO()
+            with patch("sys.argv", ["score_cm.py", "--items-csv", str(csv_path),
+                                    "--output-dir", str(output)]), redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as error:
+                    main()
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("정답 SQL 파싱 실패 (문항 ID bad)", stderr.getvalue())
+            self.assertFalse(output.exists())
+
+
+class BlockMatchingModeTest(unittest.TestCase):
+    def test_same_where_can_match_at_different_depths(self):
+        gold = "SELECT id FROM (SELECT id FROM t WHERE person_id = 10) s"
+        generated = "SELECT id FROM t WHERE person_id = 10"
+        row = ("test", gold, generated, None, {})
+        aligned = score_row(row, {})
+        same_depth = score_row(row, {}, block_matching="same-depth")
+        relaxed = score_row(row, {}, block_matching="ignore-position")
+        self.assertEqual(aligned["components"]["WHERE"]["matched"], 0)
+        self.assertEqual(same_depth["components"]["WHERE"]["matched"], 0)
+        self.assertEqual(relaxed["components"]["WHERE"]["matched"], 1)
+        self.assertEqual(relaxed["components"]["WHERE"]["by_block"]["*"]["f1"], 1)
+        self.assertEqual(relaxed["overall"]["f1"], 0.75)
+
+    def test_same_depth_matches_where_in_different_block_slots(self):
+        gold = "SELECT (SELECT id FROM t WHERE person_id = 10), (SELECT id FROM u)"
+        generated = "SELECT (SELECT id FROM u), (SELECT id FROM t WHERE person_id = 10)"
+        row = ("test", gold, generated, None, {})
+        self.assertEqual(score_row(row, {})["components"]["WHERE"]["matched"], 0)
+        result = score_row(row, {}, block_matching="same-depth")
+        self.assertEqual(result["components"]["WHERE"]["by_block"]["depth:1"]["f1"], 1)
+        # SELECT 목록의 위치는 모드와 관계없이 비교한다.
+        swapped = score_row(("ordered", "SELECT 1, 2", "SELECT 2, 1", None, {}),
+                            {}, block_matching="same-depth")
+        self.assertEqual(swapped["components"]["SELECT"]["matched"], 0)
+
+    def test_clause_boundaries_and_duplicate_counts(self):
+        gold = "SELECT 1 FROM t WHERE person_id = 10 AND person_id = 10"
+        only_one = "SELECT 1 FROM t WHERE person_id = 10"
+        moved = "SELECT 1 FROM t JOIN u ON person_id = 10"
+        duplicates = score_row(("test", gold, only_one, None, {}), {}, block_matching="ignore-position")
+        self.assertEqual(duplicates["components"]["WHERE"]["gold"], 2)
+        self.assertEqual(duplicates["components"]["WHERE"]["matched"], 1)
+        roles = score_row(("test", gold, moved, None, {}), {}, block_matching="ignore-position")
+        self.assertEqual(roles["components"]["WHERE"]["matched"], 0)
+        self.assertEqual(roles["components"]["JOIN ON"]["matched"], 0)
 
 
 if __name__ == "__main__":
